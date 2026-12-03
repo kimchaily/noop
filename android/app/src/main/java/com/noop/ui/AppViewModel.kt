@@ -396,22 +396,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Last HR zone the coach saw (1..5, 0 = below Zone 1); -1 until the first sample. Mirrors macOS lastCoachZone. */
     private var lastZone = -1
 
-    // Double-tap action (parity since 4.2.8) — persisted in SharedPreferences (NoopPrefs). Default NONE,
-    // manual-first. The Automations screen edits this; the live double-tap dispatch (init collector below)
-    // reads it. Port of macOS BehaviorStore.doubleTapAction + AppModel.runMacAction (the Apple-applicable
-    // subset only — no lockScreen / runShortcut on Android).
-    private val _doubleTapAction =
-        MutableStateFlow(DoubleTapAction.fromRaw(NoopPrefs.of(appContext).getString(DOUBLE_TAP_ACTION_KEY, null)))
-    /** What a strap double-tap triggers. */
-    val doubleTapAction: StateFlow<DoubleTapAction> = _doubleTapAction.asStateFlow()
+    // Double-tap actions (parity since 4.2.8; chains added later) — one per chain length: double-tap
+    // once / twice / three times in a row ([DoubleTapChain]). Persisted in SharedPreferences (NoopPrefs),
+    // each default NONE, manual-first; the single double-tap keeps its original key. The Automations
+    // screen edits these; the double-tap collector in init counts chains and runs the matching one. Port
+    // of macOS BehaviorStore.doubleTapAction + AppModel.runMacAction (the Apple-applicable subset only —
+    // no lockScreen / runShortcut on Android). Declared above init, which collects the taps.
+    private val _doubleTapActions = MutableStateFlow(
+        List(DoubleTapChain.MAX_DOUBLE_TAPS) { i ->
+            DoubleTapAction.fromRaw(NoopPrefs.of(appContext).getString(DoubleTapChain.prefKey(i + 1), null))
+        },
+    )
+    /** What a chain of double-taps triggers: index 0 = double-tap once, 1 = twice, 2 = three times. */
+    val doubleTapActions: StateFlow<List<DoubleTapAction>> = _doubleTapActions.asStateFlow()
 
-    /** Last strap [LiveState.lastEvent] the double-tap dispatch acted on, so a single physical tap fires
-     *  exactly once: a DOUBLE_TAP event lingers in lastEvent (it's the most-recent event) and the
-     *  collector re-runs on every LiveState emission, so we only dispatch on a FRESH transition into a
-     *  DOUBLE_TAP event. Mirrors the iOS AppModel debounce (lastDoubleTapAt). Seeded with whatever event
-     *  is already current so a ViewModel recreated right after a double-tap (e.g. a screen rotation, the
-     *  process-owned BLE client keeps the old lastEvent) treats it as already-handled, not a fresh tap. */
-    private var lastDispatchedEvent: String? = ble.state.value.lastEvent
+    /** Counts double-taps chained within [DoubleTapChain.CHAIN_WINDOW_MS]; main thread only. */
+    private val doubleTapSequencer = DoubleTapSequencer()
+    /** The pending "no further double-tap came" timer of the current chain, if any. */
+    private var doubleTapChainJob: Job? = null
 
     // PHONE smart alarm (#207) — distinct from the strap-firmware buzz alarm above. The state lives in
     // its own [SmartAlarmStore]; the GUARANTEED wake is an exact OS alarm via [SmartAlarmScheduler],
@@ -542,7 +544,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // still flowing keeps the median (matches AppModel.ingestHR's disconnect guard).
                 if (state.heartRate == null && state.rr.isEmpty()) resetSmoothing()
                 coachZone(state)
-                dispatchDoubleTap(state)
                 if (state.bonded && !lastBonded) {
                     // #59/#536: re-arm the strap on (re)bond. One reconcile covers BOTH the smart wake-alarm
                     // and the Buzz-WHOOP companion, arming the single slot to the earliest either wants (#5).
@@ -553,6 +554,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 lastBonded = state.bonded
             }
+        }
+        // Strap double-taps: one emission per fresh live tap (WhoopBleClient.doubleTaps). Chains are
+        // counted here and the matching action runs once the chain is complete.
+        viewModelScope.launch {
+            ble.doubleTaps.collect { onStrapDoubleTap() }
         }
         // Multi-WHOOP identity adoption: feed the connected strap's BLE address into the coordinator so the
         // active WHOOP row adopts it on first connect (and a different-but-registered strap is logged, not
@@ -2395,36 +2401,62 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  or on a 5/MG (cmd 122 isn't confirmed on its 0x13 path). Used by the Breathe session teardown. */
     fun stopHaptics() = ble.stopHaptics()
 
-    // --- Double-tap action (parity since 4.2.8). Persisted via NoopPrefs; dispatched from the init
-    // LiveState collector on a fresh DOUBLE_TAP event. Port of macOS BehaviorStore.doubleTapAction +
-    // AppModel.handleDoubleTap / runMacAction (Apple-applicable subset only). ---
+    // --- Double-tap actions (parity since 4.2.8; chains of up to three). Persisted via NoopPrefs;
+    // dispatched from the init collector on each fresh strap double-tap. Port of macOS
+    // BehaviorStore.doubleTapAction + AppModel.handleDoubleTap / runMacAction (Apple-applicable subset). ---
 
-    /** Set the double-tap action (driven by the Automations screen) and persist it. */
-    fun setDoubleTapAction(action: DoubleTapAction) {
-        _doubleTapAction.value = action
-        NoopPrefs.of(appContext).edit().putString(DOUBLE_TAP_ACTION_KEY, action.name).apply()
+    /** Set the action for a chain of [count] double-taps (1..[DoubleTapChain.MAX_DOUBLE_TAPS]; driven by
+     *  the Automations screen) and persist it. */
+    fun setDoubleTapAction(count: Int, action: DoubleTapAction) {
+        if (count !in 1..DoubleTapChain.MAX_DOUBLE_TAPS) return
+        _doubleTapActions.value = _doubleTapActions.value.toMutableList().also { it[count - 1] = action }
+        NoopPrefs.of(appContext).edit().putString(DoubleTapChain.prefKey(count), action.name).apply()
     }
 
-    /** Run the configured double-tap action NOW (the Automations "Test action" button). Mirrors the iOS
-     *  AutomationsView "Test action" calling model.runMacAction directly. */
-    fun testDoubleTapAction() = runDoubleTapAction(_doubleTapAction.value)
+    /** Run the action set for a chain of [count] double-taps NOW (the Automations per-row test button).
+     *  Mirrors the iOS AutomationsView "Test action" calling model.runMacAction directly. */
+    fun testDoubleTapAction(count: Int) =
+        runDoubleTapAction(DoubleTapChain.actionFor(_doubleTapActions.value, count))
 
     /**
-     * Dispatch the double-tap action when the strap reports a FRESH double-tap. The BLE client already
-     * surfaces the gesture as [LiveState.lastEvent] = "DOUBLE_TAP(14)" (WhoopBleClient onInbound) — it
-     * does NOT change the decode; this just consumes the event it already publishes. Debounced on the
-     * event identity: [lastEvent] keeps its last value across many LiveState emissions, so without the
-     * [lastDispatchedEvent] guard a single tap would fire on every subsequent emission. Mirrors the iOS
-     * AppModel.handleDoubleTap (which debounces on a 1.2s window over the same onDoubleTap closure).
+     * One fresh strap double-tap (WhoopBleClient.doubleTaps — the decode is unchanged). Feeds the
+     * [doubleTapSequencer]: when no longer chain has an action it fires at once (so a setup with only
+     * the single double-tap behaves exactly as before), otherwise it waits up to
+     * [DoubleTapChain.CHAIN_WINDOW_MS] for the next double-tap. Runs on the main thread (viewModelScope),
+     * so the sequencer and its timer are never touched concurrently.
      */
-    private fun dispatchDoubleTap(state: LiveState) {
-        val ev = state.lastEvent
-        if (ev == lastDispatchedEvent) return       // not a fresh event since we last looked
-        lastDispatchedEvent = ev
-        if (ev == null || !ev.startsWith("DOUBLE_TAP")) return
-        val action = _doubleTapAction.value
-        if (action == DoubleTapAction.NONE) return
-        ble.externalLog("Double-tap -> ${action.label}")
+    private fun onStrapDoubleTap() {
+        val actions = _doubleTapActions.value
+        when (val step = doubleTapSequencer.onDoubleTap(
+            android.os.SystemClock.elapsedRealtime(), DoubleTapChain.highestAssigned(actions),
+        )) {
+            is DoubleTapSequencer.Step.Fire -> {
+                doubleTapChainJob?.cancel()
+                doubleTapChainJob = null
+                runDoubleTapChain(step.count)
+            }
+            is DoubleTapSequencer.Step.Wait -> {
+                doubleTapChainJob?.cancel()
+                doubleTapChainJob = viewModelScope.launch {
+                    delay(step.windowMs)
+                    doubleTapChainJob = null
+                    runDoubleTapChain(doubleTapSequencer.flush())
+                }
+            }
+            DoubleTapSequencer.Step.Ignore -> {}
+        }
+    }
+
+    /** Run the action for a completed chain of [count] double-taps (log line names the chain length). */
+    private fun runDoubleTapChain(count: Int) {
+        if (count <= 0) return
+        val action = DoubleTapChain.actionFor(_doubleTapActions.value, count)
+        val chain = if (count == 1) "Double-tap" else "Double-tap x$count"
+        if (action == DoubleTapAction.NONE) {
+            ble.externalLog("$chain -> nothing set for this many")
+            return
+        }
+        ble.externalLog("$chain -> ${action.label}")
         runDoubleTapAction(action)
     }
 
@@ -2438,6 +2470,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             DoubleTapAction.MARK_MOMENT -> markMoment()
             DoubleTapAction.SLEEP_MARK -> markSleep()
             DoubleTapAction.HAPTIC_CLOCK -> ble.buzzTimeNow(is24h = localeUses24HourClock())
+            DoubleTapAction.BATTERY_BUZZ -> ble.buzzBatteryNow()
         }
     }
 
@@ -2530,8 +2563,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         const val ANALYZE_INTERVAL_MS = 15 * 60 * 1_000L
         /** Daily re-arm cadence for the single-instant strap firmware alarm (secondary buzz cue). */
         const val STRAP_ALARM_REARM_INTERVAL_MS = 24 * 60 * 60 * 1_000L
-        /** SharedPreferences key for the persisted double-tap action (stored as the enum NAME). */
-        const val DOUBLE_TAP_ACTION_KEY = "noop.doubleTapAction"
     }
 }
 
@@ -2547,7 +2578,8 @@ enum class DoubleTapAction {
     BUZZ_BACK,    // a single confirming buzz
     MARK_MOMENT,  // log a timestamped "moment" to the strap log
     SLEEP_MARK,   // log a sleep mark (#461)
-    HAPTIC_CLOCK; // buzz the current time out on the strap (#460)
+    HAPTIC_CLOCK, // buzz the current time out on the strap (#460)
+    BATTERY_BUZZ; // buzz the strap's charge, one buzz per full 10 % (Android only for now)
 
     /** The picker label, mirroring the iOS `MacActionKind.label` wording for the same cases. */
     val label: String
@@ -2557,6 +2589,7 @@ enum class DoubleTapAction {
             MARK_MOMENT -> "Mark a moment"
             SLEEP_MARK -> "Log a sleep mark"
             HAPTIC_CLOCK -> "Buzz the time"
+            BATTERY_BUZZ -> "Buzz the battery"
         }
 
     companion object {
