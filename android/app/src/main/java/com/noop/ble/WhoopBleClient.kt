@@ -35,6 +35,7 @@ import com.noop.protocol.BackfillCaptureSummary
 import com.noop.protocol.CommandNumber
 import com.noop.protocol.DeviceFamily
 import com.noop.protocol.Framing
+import com.noop.protocol.HapticBattery
 import com.noop.protocol.HapticClock
 import com.noop.protocol.Reassembler
 import com.noop.protocol.Streams
@@ -66,8 +67,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -731,6 +735,17 @@ class WhoopBleClient(
                 event.startsWith("WRIST_ON") || event.startsWith("WRIST_OFF")
 
         /**
+         * Is this DOUBLE_TAP a second copy of the previous one rather than a new tap? Only mid-sync: a
+         * live double-tap can arrive on the live path AND again inside the offload while [backfilling],
+         * both stamped with the same strap-RTC second ([ts]). Outside a sync the live path never sees a
+         * replay, so nothing is dropped. With chained double-taps (twice / three times) a duplicate would
+         * otherwise read as an extra tap. Trade-off: two genuine double-taps inside the same strap second
+         * during a sync count as one. Pure → unit-testable without a live GATT.
+         */
+        fun isRedeliveredDoubleTap(ts: Long?, previousTs: Long?, backfilling: Boolean): Boolean =
+            backfilling && ts != null && ts > 0 && ts == previousTs
+
+        /**
          * PR #577: should this EVENT fire the smart-alarm re-arm (onSmartAlarmFired)? True ONLY for a LIVE
          * STRAP_DRIVEN_ALARM_EXECUTED (event 57) — a HISTORICAL one replayed mid-backfill ([replayedOffload])
          * must not spuriously re-arm. Event 57 is NOT a gesture ([isGestureEvent] returns false for it), so it
@@ -957,6 +972,19 @@ class WhoopBleClient(
         LiveState(lastSyncAt = NoopPrefs.lastSyncAt(context).takeIf { it > 0L }),
     )
     val state: StateFlow<LiveState> = _state.asStateFlow()
+
+    /**
+     * One emission per fresh, live strap double-tap. [LiveState.lastEvent] can't carry this: two
+     * double-taps in a row leave it at the same "DOUBLE_TAP(14)" string, so the second never looked
+     * new and was dropped — which also made chaining double-taps impossible. No replay, so a ViewModel
+     * created after a tap never sees it as new. Consumed by [com.noop.ui.AppViewModel].
+     */
+    private val _doubleTaps = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+    val doubleTaps: SharedFlow<Unit> = _doubleTaps.asSharedFlow()
+
+    /** Strap-RTC second of the last double-tap emitted on [doubleTaps], for [isRedeliveredDoubleTap]. */
+    @Volatile
+    private var lastDoubleTapTs: Long? = null
 
     // MARK: Multi-WHOOP (additive — inert on the single-WHOOP path; MW-2/MW-3 parity with iOS BLEManager).
 
@@ -2134,8 +2162,37 @@ class WhoopBleClient(
             return
         }
         log("Haptic Clock: buzzing ${pulses.size} pulses for the current time (${if (is24h) "24h" else "12h"}).")
-        // Walk the encoder's pulse list, converting each (durationMs,gapMs) into a scheduled buzz.
-        // A long pulse is felt as a heavier buzz (2 stacked loops); a short pulse as a light one (1).
+        playPulses(pulses)
+    }
+
+    /**
+     * Battery read-out: buzz the strap's charge on the wrist, one buzz per full 10 % (70-79 % → 7,
+     * 80-89 % → 8, 100 % → 10; under 10 % one long buzz). The schedule is the pure, unit-tested
+     * [HapticBattery] encoder, played through the same buzz as the Haptic Clock.
+     *
+     * Uses the last reading in [LiveState.batteryPct] (polled about once a minute while connected).
+     * With no reading yet it buzzes nothing and asks the strap for one, so a second try works.
+     * Returns the number of buzzes scheduled (0 when there was nothing to buzz).
+     */
+    fun buzzBatteryNow(): Int {
+        val pct = _state.value.batteryPct
+        val pulses = HapticBattery.pulses(pct)
+        if (pct == null || pulses.isEmpty()) {
+            log("Battery buzz: no battery reading yet - asking the strap; try again in a moment.")
+            refreshBattery()
+            return 0
+        }
+        val tens = HapticBattery.tens(pct)
+        val pattern = if (tens == 0) "one long buzz (under 10%)" else "$tens buzz(es)"
+        log("Battery buzz: ${pct.toInt()}% -> $pattern")
+        playPulses(pulses)
+        return pulses.size
+    }
+
+    /** Play a pulse list on the strap: one [buzz] per pulse, started [HapticClock.Pulse.durationMs] +
+     *  [HapticClock.Pulse.gapMs] after the previous one. A long pulse is felt as a heavier buzz (2
+     *  stacked loops), a short pulse as a light one (1). Shared by the Haptic Clock and battery read-out. */
+    private fun playPulses(pulses: List<HapticClock.Pulse>) {
         var offsetMs = 0L
         for (pulse in pulses) {
             val loops = if (pulse.isLong) 2 else 1
@@ -3571,9 +3628,14 @@ class WhoopBleClient(
                             _state.update { it.copy(lastEvent = ev) }
                             when {
                                 ev.startsWith("DOUBLE_TAP") -> {
-                                    // Surfaced via lastEvent only — the decode is unchanged. AppViewModel's
-                                    // LiveState collector (dispatchDoubleTap) debounces on the event identity
-                                    // and runs the user's chosen DoubleTapAction (parity since 4.2.8).
+                                    // The decode is unchanged. Each fresh tap is emitted on [doubleTaps];
+                                    // AppViewModel counts chained taps and runs the chosen DoubleTapAction.
+                                    if (isRedeliveredDoubleTap(ts, lastDoubleTapTs, backfilling)) {
+                                        log("Double-tap: ignored a second copy delivered mid-sync (same strap time)")
+                                    } else {
+                                        lastDoubleTapTs = ts
+                                        _doubleTaps.tryEmit(Unit)
+                                    }
                                 }
                                 ev.startsWith("WRIST_ON") -> {
                                     if (!_state.value.worn) _state.update { it.copy(worn = true) }

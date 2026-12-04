@@ -27,11 +27,10 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.TouchApp
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -47,6 +46,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.noop.analytics.HrZones
@@ -64,9 +64,10 @@ import kotlin.math.roundToInt
 fun AutomationsScreen(viewModel: AppViewModel) {
     val live by viewModel.live.collectAsStateWithLifecycle()
 
-    // Double-tap action (parity since 4.2.8) — real + persisted via the ViewModel (NoopPrefs). The
-    // dispatch runs in the ViewModel on a fresh strap DOUBLE_TAP event; this card just edits the choice.
-    val doubleTapAction by viewModel.doubleTapAction.collectAsStateWithLifecycle()
+    // Double-tap actions (parity since 4.2.8; chains of up to three) — real + persisted via the
+    // ViewModel (NoopPrefs). The ViewModel counts chained strap double-taps and runs the matching action;
+    // this card just edits the choices. Index 0 = once, 1 = twice, 2 = three times.
+    val doubleTapActions by viewModel.doubleTapActions.collectAsStateWithLifecycle()
 
     var stressNudge by remember { mutableStateOf(false) }
     var autoLockOnWristOff by remember { mutableStateOf(false) }
@@ -112,35 +113,49 @@ fun AutomationsScreen(viewModel: AppViewModel) {
         title = "Automations",
         subtitle = "Make the strap do things: tap to act, walk away to lock, train by feel.",
     ) {
-        // Double-tap (parity since 4.2.8): a real, persisted action picker bound to the ViewModel, with a
-        // Test action button. Mirrors AutomationsView.swift's Picker (Apple-applicable subset only; no
-        // lockScreen / runShortcut on Android).
+        // Double-tap (parity since 4.2.8): real, persisted action pickers bound to the ViewModel — one per
+        // chain length (double-tap once / twice / three times in a row), each with its own test button.
+        // Mirrors AutomationsView.swift's Picker (Apple-applicable subset only; no lockScreen /
+        // runShortcut on Android). The strap only reports a double-tap, so longer "tap counts" are chains
+        // of double-taps, counted in the ViewModel (DoubleTapChain).
         item {
         SettingsSection(
             icon = Icons.Filled.TouchApp,
             title = "Double-tap",
-            blurb = "Double-tap the strap to trigger an action on this device. (The strap exposes a single double-tap gesture.)",
-            active = doubleTapAction != DoubleTapAction.NONE,
+            blurb = "Double-tap the strap to trigger an action on this device. Double-tap two or three times in a row for different actions.",
+            active = doubleTapActions.any { it != DoubleTapAction.NONE },
         ) {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("When I double-tap", style = NoopType.body, color = Palette.textPrimary)
-                Spacer(Modifier.weight(1f))
-                DoubleTapActionPicker(
-                    selected = doubleTapAction,
-                    onSelect = { viewModel.setDoubleTapAction(it) },
+            Text("When I double-tap…", style = NoopType.body, color = Palette.textPrimary)
+            for (count in 1..DoubleTapChain.MAX_DOUBLE_TAPS) {
+                if (count > 1) RowDivider()
+                val selected = DoubleTapChain.actionFor(doubleTapActions, count)
+                DoubleTapChainRow(
+                    count = count,
+                    selected = selected,
+                    onSelect = { viewModel.setDoubleTapAction(count, it) },
+                    onTest = { viewModel.testDoubleTapAction(count) },
+                )
+            }
+            if (DoubleTapChain.highestAssigned(doubleTapActions) > 1) {
+                val chainSeconds = DoubleTapChain.CHAIN_WINDOW_MS / 1000
+                Text(
+                    "Keep the double-taps in a row within about $chainSeconds seconds of each other. With twice " +
+                        "or 3 times set, a single double-tap acts about $chainSeconds seconds later, once Choop " +
+                        "knows no more are coming.",
+                    style = NoopType.footnote,
+                    color = Palette.textTertiary,
+                )
+            }
+            if (DoubleTapAction.BATTERY_BUZZ in doubleTapActions) {
+                Text(
+                    "Buzz the battery: one buzz per full 10% (70% → 7 buzzes), with a short pause after " +
+                        "the fifth. Under 10% it gives one long buzz.",
+                    style = NoopType.footnote,
+                    color = Palette.textTertiary,
                 )
             }
             RowDivider()
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(
-                    onClick = { viewModel.testDoubleTapAction() },
-                    enabled = doubleTapAction != DoubleTapAction.NONE,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Palette.accent),
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Test action", style = NoopType.body)
-                }
                 Spacer(Modifier.weight(1f))
                 StatePill(
                     if (live.bonded) "Strap bonded" else "Not connected",
@@ -533,28 +548,68 @@ private fun SettingsSection(
     }
 }
 
+/** One chain length in the Double-tap card: "Twice" + its rhythm, the action picker, and a test button
+ *  that runs the chosen action now (disabled while it's "Nothing"). */
+@Composable
+private fun DoubleTapChainRow(
+    count: Int,
+    selected: DoubleTapAction,
+    onSelect: (DoubleTapAction) -> Unit,
+    onTest: () -> Unit,
+) {
+    val label = DoubleTapChain.countLabel(count)
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = NoopType.body, color = Palette.textPrimary)
+            Text(DoubleTapChain.rhythm(count), style = NoopType.footnote, color = Palette.textTertiary)
+        }
+        Spacer(Modifier.width(8.dp))
+        DoubleTapActionPicker(
+            selected = selected,
+            onSelect = onSelect,
+            contentDescription = "Choose the action for double-tap ${label.lowercase()}",
+        )
+        IconButton(onClick = onTest, enabled = selected != DoubleTapAction.NONE) {
+            Icon(
+                Icons.Filled.PlayArrow,
+                contentDescription = "Test double-tap ${label.lowercase()}",
+                tint = if (selected != DoubleTapAction.NONE) Palette.accent else Palette.textTertiary,
+            )
+        }
+    }
+}
+
 /** A compact dropdown that mirrors the iOS double-tap Picker: a tappable label + chevron that opens a
  *  menu of [DoubleTapAction]s. Labels come from [DoubleTapAction.label] so both clients read the same. */
 @Composable
 private fun DoubleTapActionPicker(
     selected: DoubleTapAction,
     onSelect: (DoubleTapAction) -> Unit,
+    contentDescription: String = "Choose double-tap action",
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         Row(
             modifier = Modifier
+                .widthIn(max = 200.dp)
                 .clip(CircleShape)
                 .clickable { expanded = true }
                 .background(Palette.surfaceInset)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(selected.label, style = NoopType.body, color = Palette.textPrimary)
+            Text(
+                selected.label,
+                style = NoopType.body,
+                color = Palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
             Spacer(Modifier.width(4.dp))
             Icon(
                 Icons.Filled.ArrowDropDown,
-                contentDescription = "Choose double-tap action",
+                contentDescription = contentDescription,
                 tint = Palette.textSecondary,
                 modifier = Modifier.size(18.dp),
             )

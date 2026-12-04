@@ -45,6 +45,25 @@ class StrapEventRoutingTest {
         }
     }
 
+    // Mid-sync, a second DOUBLE_TAP carrying the SAME strap-RTC second is a re-delivered copy of the last
+    // one (live path + offload), not a new tap — otherwise one double-tap would count as a chain of two.
+    @Test fun redeliveredDoubleTapMidSyncIsDropped() {
+        assertTrue(WhoopBleClient.isRedeliveredDoubleTap(ts = 1_700_000_000L, previousTs = 1_700_000_000L, backfilling = true))
+    }
+
+    // Outside a sync the live path never sees a replay, so a same-second repeat is a genuine second tap.
+    @Test fun sameSecondDoubleTapOutsideSyncIsKept() {
+        assertFalse(WhoopBleClient.isRedeliveredDoubleTap(ts = 1_700_000_000L, previousTs = 1_700_000_000L, backfilling = false))
+    }
+
+    // A different second, a missing / zero timestamp, or no previous tap is never treated as a copy.
+    @Test fun distinctOrUnknownTimestampsAreKept() {
+        assertFalse(WhoopBleClient.isRedeliveredDoubleTap(ts = 1_700_000_001L, previousTs = 1_700_000_000L, backfilling = true))
+        assertFalse(WhoopBleClient.isRedeliveredDoubleTap(ts = null, previousTs = null, backfilling = true))
+        assertFalse(WhoopBleClient.isRedeliveredDoubleTap(ts = 0L, previousTs = 0L, backfilling = true))
+        assertFalse(WhoopBleClient.isRedeliveredDoubleTap(ts = 1_700_000_000L, previousTs = null, backfilling = true))
+    }
+
     // Other non-gesture events (BLE_BONDED, BATTERY_LEVEL) take the non-gesture branch but must not fire the
     // smart-alarm dispatch — only event 57 does.
     @Test fun otherNonGestureEventsDoNotFireSmartAlarm() {
