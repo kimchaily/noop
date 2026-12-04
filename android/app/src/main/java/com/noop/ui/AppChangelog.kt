@@ -25,7 +25,7 @@ object AppChangelog {
      * Bump this when you add a release below. The "What's New" sheet shows automatically when the
      * stored last-seen version is behind this. (Decoupled from the bundle version on purpose.)
      */
-    const val CURRENT_VERSION = "8.4.0"
+    const val CURRENT_VERSION = "8.5.0"
 
     data class Release(
         val version: String,
@@ -36,6 +36,16 @@ object AppChangelog {
 
     /** Newest first. */
     val releases: List<Release> = listOf(
+        Release(
+            version = "8.5.0",
+            title = "Chain strap double-taps and buzz the battery level",
+            date = "December 2026",
+            items = listOf(
+                "**Double-tap once, twice or three times.** Automations → Double-tap now has a row for each: double-tap the strap once, twice in a row or three times in a row, and give each its own action. Your existing double-tap choice carries over. With only \"Once\" set it still fires instantly; once \"Twice\" or \"3 times\" is set, a single double-tap acts about 2 seconds later, when Choop knows no more are coming.",
+                "**Buzz the battery.** A new action buzzes the strap's charge on your wrist: one buzz per full 10% (70% gives 7 buzzes, 80% gives 8), with a short pause after the fifth so it's easy to count. Under 10% you get one long buzz.",
+                "**Back-to-back double-taps register.** A second double-tap straight after the first used to be ignored unless the strap reported something else in between. Every double-tap now counts.",
+            ),
+        ),
         Release(
             version = "8.4.0",
             title = "Navigation your way on a foldable: left, right or bottom, edge to edge",
